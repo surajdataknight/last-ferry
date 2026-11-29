@@ -67,14 +67,16 @@ var portRooms = []Room{
 	{
 		ID:   Warehouse,
 		Name: "Bonded Warehouse",
-		Description: "Crates stacked to the rafters, every one under a customs seal. Wharf Lane, " +
-			"to the west, is the only way out.",
+		Description: "Crates stacked to the rafters, every one under a customs seal, and customs keeps " +
+			"the only key. The canal laps at the loading door; Wharf Lane, to the west, is the only " +
+			"way out.",
 	},
 	{
 		ID:   Customs,
 		Name: "Customs House",
-		Description: "Ledgers, rubber stamps and a clerk who never looks up. Bridge Road leaves " +
-			"north toward the canal; the customs gate opens south onto the ferry dock.",
+		Description: "Ledgers, rubber stamps and a ring of customs keys on a hook behind the counter. " +
+			"Bridge Road leaves north toward the canal; the customs gate opens south onto the ferry " +
+			"dock.",
 	},
 	{
 		ID:   Dock,
@@ -85,8 +87,8 @@ var portRooms = []Room{
 	},
 }
 
-// walk times are placeholders for the clock in milestone 2; the long side of
-// the loop is meant to cost noticeably more than cutting through the market.
+// walk times are on the match clock; the long side of the loop costs
+// noticeably more than cutting through the market.
 var portPassages = []Passage{
 	{Name: "inn door", A: Market, FromA: West, B: Inn, FromB: East, Walk: 10 * time.Second},
 	{Name: "net alley", A: Market, FromA: North, B: Ropewalk, FromB: South, Walk: 30 * time.Second},

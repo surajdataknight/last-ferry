@@ -1,89 +1,209 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/surajdataknight/last-ferry/internal/match"
 	"github.com/surajdataknight/last-ferry/internal/town"
 )
 
-func press(t *testing.T, m Model, keys ...tea.KeyPressMsg) Model {
-	t.Helper()
-	for _, k := range keys {
-		next, _ := m.Update(k)
-		m = next.(Model)
-	}
-	return m
+// rig is a dashboard on a real host with a fake clock.
+type rig struct {
+	t     *testing.T
+	m     Model
+	clock *match.FakeClock
 }
 
-func letter(r rune) tea.KeyPressMsg { return tea.KeyPressMsg{Code: r, Text: string(r)} }
+func newRig(t *testing.T, cfg match.Config, w, h int) *rig {
+	t.Helper()
+	clock := match.NewFakeClock()
+	mt, err := match.New(cfg, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	r := &rig{t: t, clock: clock, m: New(ctx, match.Run(ctx, mt), match.You)}
+	r.send(tea.WindowSizeMsg{Width: w, Height: h})
+	return r
+}
 
-var (
-	enter = tea.KeyPressMsg{Code: tea.KeyEnter}
-	down  = tea.KeyPressMsg{Code: tea.KeyDown}
-)
+func (r *rig) send(msg tea.Msg) tea.Cmd {
+	next, cmd := r.m.Update(msg)
+	r.m = next.(Model)
+	return cmd
+}
 
-func screen(m Model) string { return ansi.Strip(m.View().Content) }
+func key(k string) tea.KeyPressMsg {
+	switch k {
+	case "enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter}
+	case "down":
+		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "up":
+		return tea.KeyPressMsg{Code: tea.KeyUp}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "ctrl+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	}
+	return tea.KeyPressMsg{Code: []rune(k)[0], Text: k}
+}
+
+func (r *rig) press(keys ...string) tea.Cmd {
+	var cmd tea.Cmd
+	for _, k := range keys {
+		cmd = r.send(key(k))
+	}
+	return cmd
+}
+
+// wait moves the clock and lets the dashboard refresh, as its tick would.
+func (r *rig) wait(d time.Duration) {
+	r.clock.Advance(d)
+	r.send(tickMsg{})
+}
+
+func (r *rig) screen() string { return ansi.Strip(r.m.View().Content) }
+
+func (r *rig) fed(text string) bool {
+	for _, l := range r.m.feed {
+		if strings.Contains(l.text, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *rig) at() town.RoomID { return r.m.obs.Room.ID }
 
 func TestCompassKeysWalkBothRoutesToTheDock(t *testing.T) {
-	m := New(town.Port(), town.Market)
-	m = press(t, m, letter('s'))
-	if m.At() != town.Dock || m.arrivedBy != "market stairs" {
-		t.Fatalf("market, south: got %s by %q", m.At(), m.arrivedBy)
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("r", "s")
+	r.wait(20 * time.Second)
+	if r.at() != town.Dock || r.m.obs.ArrivedBy != "market stairs" {
+		t.Fatalf("market, south: got %s by %q", r.at(), r.m.obs.ArrivedBy)
 	}
 
-	m = New(town.Port(), town.Market)
-	m = press(t, m, letter('n'), letter('e'), letter('s'), letter('s'))
-	if m.At() != town.Dock || m.arrivedBy != "customs gate" {
-		t.Fatalf("long way: got %s by %q", m.At(), m.arrivedBy)
+	r = newRig(t, match.Standard(1), 120, 30)
+	r.press("r")
+	for _, step := range []struct {
+		key  string
+		walk time.Duration
+	}{{"n", 30 * time.Second}, {"e", 40 * time.Second}, {"s", 30 * time.Second}, {"s", 20 * time.Second}} {
+		r.press(step.key)
+		r.wait(step.walk)
 	}
-	if got := clock(m.walked); got != "2:00" {
-		t.Fatalf("long way walked %s, want 2:00", got)
+	if r.at() != town.Dock || r.m.obs.ArrivedBy != "customs gate" {
+		t.Fatalf("long way: got %s by %q", r.at(), r.m.obs.ArrivedBy)
+	}
+	if got := clock(r.m.obs.Clock); got != "2:00" {
+		t.Fatalf("long way took %s, want 2:00", got)
 	}
 }
 
 func TestInvalidMoveLeavesPlayerInPlace(t *testing.T) {
-	m := press(t, New(town.Port(), town.Market), letter('s'))
-	walked := m.walked
-	m = press(t, m, letter('n'))
-	if m.At() != town.Dock {
-		t.Fatalf("north from the dock moved the player to %s", m.At())
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("r", "s")
+	r.wait(20 * time.Second)
+	r.press("n")
+	if r.at() != town.Dock || r.m.obs.Doing != nil {
+		t.Fatalf("north from the dock: in %s, doing %+v", r.at(), r.m.obs.Doing)
 	}
-	if m.walked != walked {
-		t.Fatalf("a failed move added walk time: %v -> %v", walked, m.walked)
-	}
-	last := m.feed[len(m.feed)-1]
-	if !last.warn || !strings.Contains(last.text, "no way north from the Ferry Dock") {
+	last := r.m.feed[len(r.m.feed)-1]
+	if last.tone != match.Warn || !strings.Contains(last.text, "no way north from the Ferry Dock") {
 		t.Fatalf("feed should explain the failed move, got %q", last.text)
 	}
 }
 
-func TestPickAnExitWithArrowsAndEnter(t *testing.T) {
-	m := New(town.Port(), town.Market)
-	// market exits in compass order: north (net alley), south (market stairs), west (inn door)
-	m = press(t, m, down, enter)
-	if m.At() != town.Dock {
-		t.Fatalf("second exit from the market should be the market stairs, got %s", m.At())
-	}
-	if m.sel != 0 {
-		t.Fatalf("selection should reset in a new room, got %d", m.sel)
-	}
-	m = press(t, m, down, down, down, down)
-	if m.sel != 1 {
-		t.Fatalf("selection should stop at the last exit, got %d", m.sel)
+func TestKeysWaitForTheClock(t *testing.T) {
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("s")
+	r.wait(time.Minute)
+	if r.at() != town.Market || !r.fed("press r when you are ready") {
+		t.Fatalf("a move before the clock started: in %s", r.at())
 	}
 }
 
-func TestScreenShowsRoomExitsAndEntrance(t *testing.T) {
+func TestPickAnActionWithArrowsAndEnter(t *testing.T) {
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("r")
+	// market options: net alley, market stairs, inn door, question the porter, search
+	r.press("down", "enter")
+	r.wait(20 * time.Second)
+	if r.at() != town.Dock {
+		t.Fatalf("the second option in the market should be the market stairs, got %s", r.at())
+	}
+	if r.m.sel != "move:customs gate" { // dock exits in compass order: east, then west
+		t.Fatalf("a new room should pick its first option, got %q", r.m.sel)
+	}
+	r.press("down", "down", "down", "down", "down", "down")
+	if r.m.sel != "board" {
+		t.Fatalf("the pick should stop at the last option, got %q", r.m.sel)
+	}
+}
+
+func TestPickFollowsTheOptionNotTheRow(t *testing.T) {
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("r", "down", "down", "down", "down")
+	if r.m.sel != "search" {
+		t.Fatalf("want search picked, got %q", r.m.sel)
+	}
+	r.wait(r.m.obs.Bells[0] + 20*time.Second) // the porter leaves; the rows shift up
+	if r.m.sel != "search" {
+		t.Fatalf("the pick moved to %q when the porter left", r.m.sel)
+	}
+}
+
+// TestPickClearsWhenThePersonLeaves: you are about to question the porter;
+// he walks off and the lamplighter walks in. Enter must not question the
+// lamplighter.
+func TestPickClearsWhenThePersonLeaves(t *testing.T) {
+	r := newRig(t, match.Standard(1), 120, 30)
+	r.press("r", "t")
+	if r.m.sel != "talk:porter" {
+		t.Fatalf("t should pick the porter, got %q", r.m.sel)
+	}
+	r.wait(r.m.obs.Bells[0] + 80*time.Second)
+	if r.m.sel != "" || !r.fed("The porter left before you could question them") {
+		t.Fatalf("after the porter left: pick %q", r.m.sel)
+	}
+	if len(r.m.obs.People) != 1 || r.m.obs.People[0].ID != "lamplighter" {
+		t.Fatalf("the lamplighter should be here now, got %+v", r.m.obs.People)
+	}
+	r.press("enter")
+	if r.m.obs.Doing != nil || !r.fed("Nothing is picked") {
+		t.Fatalf("enter with nothing picked started %+v", r.m.obs.Doing)
+	}
+}
+
+func TestBellShowsInTheHeader(t *testing.T) {
+	r := newRig(t, match.Standard(1), 100, 30)
+	r.press("r")
+	r.wait(r.m.obs.Bells[0])
+	if top := strings.Split(r.screen(), "\n")[0]; !strings.Contains(top, "FIRST BELL") || !strings.Contains(top, "10:00 to the ferry") {
+		t.Fatalf("header at the first bell: %q", top)
+	}
+	r.wait(25 * time.Second)
+	if top := strings.Split(r.screen(), "\n")[0]; strings.Contains(top, "BELL") {
+		t.Fatalf("the bell should leave the header after a while: %q", top)
+	}
+}
+
+func TestScreenShowsRoomActionsAndEntrance(t *testing.T) {
 	for _, width := range []int{120, 50} {
-		m := New(town.Port(), town.Market)
-		next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
-		m = press(t, next.(Model), letter('s'))
-		out := screen(m)
-		for _, want := range []string{"Ferry Dock", "market stairs → Fish Market", "customs gate → Customs House", "You came in by the market stairs."} {
+		r := newRig(t, match.Standard(1), width, 30)
+		r.press("r", "s")
+		r.wait(20 * time.Second)
+		out := r.screen()
+		for _, want := range []string{"to the ferry", "Ferry Dock", "market stairs → Fish Market", "customs gate → Customs House",
+			"board the ferry", "You came in by the market stairs.", "You carry nothing."} {
 			if !strings.Contains(out, want) {
 				t.Errorf("width %d: screen lacks %q:\n%s", width, want, out)
 			}
@@ -96,12 +216,18 @@ func TestScreenShowsRoomExitsAndEntrance(t *testing.T) {
 	}
 }
 
-func TestNarrowScreenKeepsExitsNearTheTop(t *testing.T) {
-	m := New(town.Port(), town.Market)
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 12})
-	rows := strings.Split(screen(next.(Model)), "\n")
+func TestNarrowScreenKeepsClockAndActionsNearTheTop(t *testing.T) {
+	r := newRig(t, match.Standard(1), 40, 12)
+	r.press("r")
+	rows := strings.Split(r.screen(), "\n")
+	if len(rows) > 12 {
+		t.Fatalf("screen is %d rows on a 12-row terminal", len(rows))
+	}
+	if !strings.Contains(rows[0], "15:00 to the ferry") {
+		t.Errorf("the clock should open the first row: %q", rows[0])
+	}
 	top := strings.Join(rows[:min(8, len(rows))], "\n")
-	for _, want := range []string{"Fish Market", "net alley", "market stairs", "inn door"} {
+	for _, want := range []string{"Fish Market", "net alley", "market stairs", "inn door", "question the porter"} {
 		if !strings.Contains(top, want) {
 			t.Errorf("first rows of a 40x12 screen lack %q:\n%s", want, top)
 		}
@@ -109,10 +235,11 @@ func TestNarrowScreenKeepsExitsNearTheTop(t *testing.T) {
 }
 
 func TestShortScreenStillShowsTheLatestEvent(t *testing.T) {
-	m := New(town.Port(), town.Market)
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	m = press(t, next.(Model), letter('s'), letter('n'))
-	rows := strings.Split(screen(m), "\n")
+	r := newRig(t, match.Standard(1), 44, 14)
+	r.press("r", "s")
+	r.wait(20 * time.Second)
+	r.press("n")
+	rows := strings.Split(r.screen(), "\n")
 	if len(rows) > 14 {
 		t.Fatalf("screen is %d rows on a 14-row terminal:\n%s", len(rows), strings.Join(rows, "\n"))
 	}
@@ -121,14 +248,78 @@ func TestShortScreenStillShowsTheLatestEvent(t *testing.T) {
 	}
 }
 
-func TestQuitKeys(t *testing.T) {
-	for _, k := range []tea.KeyPressMsg{letter('q'), {Code: 'c', Mod: tea.ModCtrl}} {
-		_, cmd := New(town.Port(), town.Market).Update(k)
+// found on the real 44x14 screen: a long newest event showed only its tail.
+func TestShortScreenShowsHowTheNewestEventStarts(t *testing.T) {
+	r := newRig(t, match.Standard(1), 44, 14)
+	if out := r.screen(); !strings.Contains(out, "0:00  You are in the Fish Market.") {
+		t.Fatalf("the newest event's first line is off screen:\n%s", out)
+	}
+	r.press("r")
+	if out := r.screen(); !strings.Contains(out, "0:00  The clock is running.") {
+		t.Fatalf("the newest event's first line is off screen:\n%s", out)
+	}
+}
+
+func TestMissedFerryShowsTheResult(t *testing.T) {
+	r := newRig(t, match.Quick(1), 100, 30)
+	r.press("r")
+	r.wait(7 * time.Minute)
+	out := r.screen()
+	for _, want := range []string{"the ferry has sailed", "YOU LOSE", "sailed without you", "The relic was hidden in the"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("result screen lacks %q:\n%s", want, out)
+		}
+	}
+
+	// found on the real 44x14 screen: a lone box border hung under the result
+	r = newRig(t, match.Quick(1), 44, 14)
+	r.press("r")
+	r.wait(7 * time.Minute)
+	rows := strings.Split(r.screen(), "\n")
+	if last := rows[len(rows)-1]; len(rows) > 14 || strings.HasPrefix(last, "╭") {
+		t.Fatalf("44x14 result screen ends badly (%d rows):\n%s", len(rows), strings.Join(rows, "\n"))
+	}
+	if !strings.Contains(r.screen(), "YOU LOSE") {
+		t.Fatalf("44x14 result screen lacks the verdict:\n%s", r.screen())
+	}
+}
+
+func TestJournalAndHelp(t *testing.T) {
+	r := newRig(t, match.Standard(1), 100, 30)
+	r.press("tab")
+	if out := r.screen(); !strings.Contains(out, "Journal") || !strings.Contains(out, "word on the quay: The relic is hidden in") {
+		t.Fatalf("journal pane:\n%s", out)
+	}
+	r.press("?")
+	if out := r.screen(); !strings.Contains(out, "finishes as she sails still counts") {
+		t.Fatalf("help should state the departure rule:\n%s", out)
+	}
+}
+
+func TestQuitAsksDuringAMatch(t *testing.T) {
+	quits := func(cmd tea.Cmd) bool {
 		if cmd == nil {
-			t.Fatalf("%s should quit", k)
+			return false
 		}
-		if _, ok := cmd().(tea.QuitMsg); !ok {
-			t.Fatalf("%s should send QuitMsg", k)
-		}
+		_, ok := cmd().(tea.QuitMsg)
+		return ok
+	}
+	r := newRig(t, match.Standard(1), 100, 30)
+	if !quits(r.press("q")) {
+		t.Fatal("q before the clock starts should quit")
+	}
+	r.press("r")
+	if quits(r.press("q")) || !strings.Contains(r.screen(), "Quit the match?") {
+		t.Fatal("q during a match should ask first")
+	}
+	if quits(r.press("n")) || r.m.quitting {
+		t.Fatal("any key but y should go back")
+	}
+	r.press("q")
+	if !quits(r.press("y")) {
+		t.Fatal("y should quit")
+	}
+	if !quits(r.press("ctrl+c")) {
+		t.Fatal("ctrl+c should always quit")
 	}
 }
