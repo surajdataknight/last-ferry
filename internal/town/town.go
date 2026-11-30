@@ -206,3 +206,49 @@ func (t *Town) Move(from RoomID, d Dir) (Exit, error) {
 	}
 	return Exit{}, ErrNoWay
 }
+
+// Route is the quickest walk between two rooms, as the exits to take in
+// order. A non-nil skip leaves out any step it returns true for, so a walker
+// can keep away from one entrance; the result is nil when no walk is left.
+func (t *Town) Route(from, to RoomID, skip func(from RoomID, e Exit) bool) []Exit {
+	if from == to {
+		return []Exit{}
+	}
+	type hop struct {
+		from RoomID
+		exit Exit
+	}
+	dist := map[RoomID]time.Duration{from: 0}
+	back := map[RoomID]hop{}
+	done := map[RoomID]bool{}
+	for {
+		var at RoomID
+		best := time.Duration(-1)
+		for _, id := range t.order {
+			if d, ok := dist[id]; ok && !done[id] && (best < 0 || d < best) {
+				at, best = id, d
+			}
+		}
+		if best < 0 {
+			break
+		}
+		done[at] = true
+		for _, e := range t.Exits(at) {
+			if skip != nil && skip(at, e) {
+				continue
+			}
+			if d, ok := dist[e.To]; !ok || best+e.Walk < d {
+				dist[e.To] = best + e.Walk
+				back[e.To] = hop{at, e}
+			}
+		}
+	}
+	if _, ok := dist[to]; !ok {
+		return nil
+	}
+	var path []Exit
+	for r := to; r != from; r = back[r].from {
+		path = append([]Exit{back[r].exit}, path...)
+	}
+	return path
+}

@@ -90,45 +90,76 @@ func (g *game) heard(text string) int {
 // goTo walks the quickest way to a room.
 func (g *game) goTo(room town.RoomID) {
 	g.t.Helper()
-	for _, via := range route(g.m.town, g.look().Room.ID, room) {
-		g.finish(Action{Kind: Move, Via: via})
+	for _, e := range g.m.town.Route(g.look().Room.ID, room, nil) {
+		g.finish(Action{Kind: Move, Via: e.Passage})
 	}
 	if at := g.look().Room.ID; at != room {
 		g.t.Fatalf("goTo %s: ended in %s", room, at)
 	}
 }
 
-// route lists the passages of the quickest walk between two rooms.
-func route(t *town.Town, from, to town.RoomID) []string {
-	type hop struct {
-		from    town.RoomID
-		passage string
+// newDuel is a match between you and the rival, both ready, the clock
+// running.
+func newDuel(t *testing.T, cfg Config) *game {
+	t.Helper()
+	c := NewFakeClock()
+	m, err := New(cfg, c, You, Rival)
+	if err != nil {
+		t.Fatal(err)
 	}
-	dist := map[town.RoomID]time.Duration{from: 0}
-	back := map[town.RoomID]hop{}
-	done := map[town.RoomID]bool{}
-	for {
-		var at town.RoomID
-		best := time.Duration(-1)
-		for _, r := range t.Rooms() {
-			if d, ok := dist[r.ID]; ok && !done[r.ID] && (best < 0 || d < best) {
-				at, best = r.ID, d
-			}
-		}
-		if best < 0 {
-			break
-		}
-		done[at] = true
-		for _, e := range t.Exits(at) {
-			if d, ok := dist[e.To]; !ok || best+e.Walk < d {
-				dist[e.To] = best + e.Walk
-				back[e.To] = hop{at, e.Passage}
-			}
+	g := &game{t: t, m: m, clock: c}
+	g.doAs(Rival, Action{Kind: Ready})
+	g.do(Action{Kind: Ready})
+	return g
+}
+
+func (g *game) lookAs(id PlayerID) Observation {
+	g.t.Helper()
+	o, err := g.m.Observe(id, 0)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return o
+}
+
+func (g *game) doAs(id PlayerID, a Action) {
+	g.t.Helper()
+	if r := g.m.Do(id, a); !r.OK {
+		g.t.Fatalf("%s: %+v refused: %s", id, a, r.Reason)
+	}
+}
+
+// heardAs counts a player's events that contain text.
+func (g *game) heardAs(id PlayerID, text string) int {
+	n := 0
+	for _, e := range g.lookAs(id).Events {
+		if strings.Contains(e.Text, text) {
+			n++
 		}
 	}
-	var path []string
-	for r := to; r != from; r = back[r].from {
-		path = append([]string{back[r].passage}, path...)
+	return n
+}
+
+// put walks a player to a room without the clock: a test set-up shortcut.
+func (g *game) put(id PlayerID, room town.RoomID) {
+	g.m.players[id].at = room
+}
+
+// give hands a player the relic without the clock: a test set-up shortcut.
+func (g *game) give(id PlayerID) {
+	g.m.relicBy = id
+	g.m.players[id].carrying = true
+	g.m.trail = append(g.m.trail, handoff{at: g.m.now, to: id})
+}
+
+// carriers counts the players who carry the relic.
+func (g *game) carriers() int {
+	g.m.catchUp()
+	n := 0
+	for _, p := range g.m.players {
+		if p.carrying {
+			n++
+		}
 	}
-	return path
+	return n
 }

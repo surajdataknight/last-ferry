@@ -1,5 +1,6 @@
 // Package match runs one match in the port town: the clock, the ferry bells
-// and departure, the townsfolk, the relic and the players' actions.
+// and departure, the townsfolk, the relic, the players' actions and the
+// watches they keep on entrances.
 //
 // Timing rules: reading an Observation is free. Every other action takes
 // match time and takes effect only when it finishes; a player has at most one
@@ -7,6 +8,11 @@
 // when it is asked for; one that finishes at the very moment she sails still
 // counts, because at any one instant actions finish before people walk, bells
 // ring or the ferry leaves.
+//
+// A watch is set when its preparation finishes and lasts until its window
+// ends. It catches whoever comes in by the watched entrance carrying the
+// relic at any moment in between, both ends included, and then the relic
+// changes hands once.
 //
 // A Match is not safe for concurrent use; a Host owns it on one goroutine.
 package match
@@ -27,8 +33,13 @@ import (
 // PlayerID names a player.
 type PlayerID string
 
-// You is the human player.
-const You PlayerID = "you"
+const (
+	You   PlayerID = "you"   // the human player
+	Rival PlayerID = "rival" // the second player, when there is one
+)
+
+// rivalName is how a player is shown to the other one.
+const rivalName = "your rival"
 
 // State is where a match is in its life.
 type State string
@@ -48,12 +59,14 @@ const (
 	Search Kind = "search" // search the room
 	Talk   Kind = "talk"   // question a person in the room
 	Take   Kind = "take"   // take the relic once found
+	Watch  Kind = "watch"  // watch one entrance of the room for the relic carrier
 	Board  Kind = "board"  // board the ferry at the dock
 	Stop   Kind = "stop"   // drop the action in progress (immediate)
 )
 
 // Action is one request. A move names a passage or, without one, a
-// direction; a talk names a person by id.
+// direction; a watch names an entrance of the room; a talk names a person by
+// id.
 type Action struct {
 	Kind   Kind
 	Dir    town.Dir
@@ -73,23 +86,27 @@ func refuse(reason string) Result { return Result{Reason: reason} }
 
 // Config sets how long a match runs and how long each action takes.
 type Config struct {
-	Length time.Duration // from the start of the clock to departure
-	Seed   int64         // picks the relic's hiding place
-	Search time.Duration
-	Talk   time.Duration
-	Take   time.Duration
-	Board  time.Duration
+	Length    time.Duration // from the start of the clock to departure
+	Seed      int64         // picks the relic's hiding place
+	Search    time.Duration
+	Talk      time.Duration
+	Take      time.Duration
+	Board     time.Duration
+	WatchPrep time.Duration // getting ready to watch an entrance
+	WatchFor  time.Duration // how long a watch lasts once it is set
 }
 
 // Standard is the default match: the ferry sails 15 minutes after the start.
 func Standard(seed int64) Config {
 	return Config{
-		Length: 15 * time.Minute,
-		Seed:   seed,
-		Search: 30 * time.Second,
-		Talk:   15 * time.Second,
-		Take:   5 * time.Second,
-		Board:  10 * time.Second,
+		Length:    15 * time.Minute,
+		Seed:      seed,
+		Search:    30 * time.Second,
+		Talk:      15 * time.Second,
+		Take:      5 * time.Second,
+		Board:     10 * time.Second,
+		WatchPrep: 10 * time.Second,
+		WatchFor:  60 * time.Second,
 	}
 }
 
@@ -110,7 +127,7 @@ func (c Config) check() error {
 	if c.Length < 4*time.Minute || c.Length > time.Hour {
 		return fmt.Errorf("match length %v: want 4 to 60 minutes", c.Length)
 	}
-	if c.Search <= 0 || c.Talk <= 0 || c.Take <= 0 || c.Board <= 0 {
+	if c.Search <= 0 || c.Talk <= 0 || c.Take <= 0 || c.Board <= 0 || c.WatchPrep <= 0 || c.WatchFor <= 0 {
 		return errors.New("every action needs a time")
 	}
 	return nil
@@ -157,11 +174,22 @@ type Person struct {
 	Name string
 }
 
+// Seen is another player in the same room, as far as you can see them. A
+// watch shows which entrance it covers only to someone who saw it prepared.
+type Seen struct {
+	ID       PlayerID
+	Name     string
+	Carrying bool   // a wrapped bundle under their arm: the relic
+	Doing    string // what they are visibly doing; "" when idle
+	Watching string // the entrance they watch, if you saw the watch prepared
+}
+
 // Doing is the action a player has in progress.
 type Doing struct {
 	Kind Kind
 	What string
-	Ends time.Duration
+	Ends time.Duration // for a watch: when the preparation ends, then when the watch does
+	Set  bool          // a watch that is set and catching
 }
 
 // Option is an action the player can ask for here. ID stays the same while
@@ -170,6 +198,7 @@ type Option struct {
 	ID     string
 	Label  string
 	Takes  time.Duration
+	Until  time.Duration // a watch: the match time it would end if started now
 	Action Action
 }
 
@@ -192,6 +221,7 @@ type Observation struct {
 	ArrivedBy string
 	Exits     []Exit
 	People    []Person
+	Others    []Seen // other players in the room
 	Carrying  bool
 	Aboard    bool
 	Doing     *Doing
@@ -209,7 +239,6 @@ type player struct {
 	ready     bool
 	found     bool // has seen the relic in its hiding place
 	carrying  bool
-	tookAt    time.Duration
 	aboard    bool
 	boardedAt time.Duration
 	job       *job
@@ -219,11 +248,26 @@ type player struct {
 }
 
 type job struct {
-	kind Kind
-	what string
-	ends time.Duration
-	item *item
-	with *local // the person being questioned
+	kind  Kind
+	what  string        // as the player sees it
+	shown string        // as others in the room see it
+	ends  time.Duration // when it finishes; for a watch, when the current phase does
+	item  *item
+	with  *local // the person being questioned
+
+	// a watch
+	via   string
+	setAt time.Duration
+	until time.Duration
+	set   bool
+	saw   map[PlayerID]bool // who saw it being prepared
+}
+
+// handoff is one time the relic changed hands.
+type handoff struct {
+	at       time.Duration
+	from, to PlayerID // from is empty when it came out of its hiding place
+	via      string   // the watched entrance, for a catch
 }
 
 // item is one scheduled happening on the match clock.
@@ -235,10 +279,12 @@ type item struct {
 	dead bool
 }
 
-// At the same instant: actions finish, then people walk, then bells ring,
-// then the ferry sails.
+// At the same instant: actions finish, then watches end, then people walk,
+// then bells ring, then the ferry sails. Watches end after actions so a
+// watch still covers an arrival at its very last moment.
 const (
 	rankAction = iota
+	rankWatchEnd
 	rankPeople
 	rankBell
 	rankDeparture
@@ -262,7 +308,8 @@ type Match struct {
 	players map[PlayerID]*player
 	order   []PlayerID
 	people  []*local
-	relicBy PlayerID // who carries the relic; empty while it is hidden
+	relicBy PlayerID  // who carries the relic; empty while it is hidden
+	trail   []handoff // every time the relic changed hands
 }
 
 // ErrNoPlayer is returned for a player id that is not in the match.
@@ -290,17 +337,29 @@ func New(cfg Config, clock Clock, players ...PlayerID) (*Match, error) {
 		if m.players[id] != nil {
 			return nil, fmt.Errorf("player %q given twice", id)
 		}
-		p := &player{id: id, at: town.Market}
-		m.players[id] = p
+		m.players[id] = &player{id: id, at: town.Market}
 		m.order = append(m.order, id)
+	}
+	ready := "when you are ready"
+	if len(m.order) > 1 {
+		ready = "when you are both ready"
+	}
+	for _, id := range m.order {
+		p := m.players[id]
 		m.tell(p, Plain, "Last night a courier hid a stolen relic somewhere in town. Be aboard the ferry with it when she sails.")
+		if len(m.order) > 1 {
+			m.tell(p, Plain, "A rival is after the same relic. Whoever is aboard with it when she sails wins; if nobody is, you both lose.")
+		}
 		m.tell(p, Plain, "Word on the quay: "+lower(fourPlaces.Text)+" Noted in your journal.")
 		m.learn(p, "word on the quay", fourPlaces.Text)
-		m.tell(p, Plain, fmt.Sprintf("You are in the %s. The ferry sails %d minutes after the clock starts; it starts when you are ready.",
-			m.roomName(p.at), int(cfg.Length/time.Minute))+m.here(p))
+		m.tell(p, Plain, fmt.Sprintf("You are in the %s. The ferry sails %d minutes after the clock starts; it starts %s.",
+			m.roomName(p.at), int(cfg.Length/time.Minute), ready)+m.here(p))
 	}
 	return m, nil
 }
+
+// HidingPlace is the room a seed hides the relic in.
+func HidingPlace(seed int64) town.RoomID { return pickHideout(seed).Room }
 
 // Do asks for an action on behalf of a player.
 func (m *Match) Do(id PlayerID, a Action) Result {
@@ -331,6 +390,8 @@ func (m *Match) Do(id PlayerID, a Action) Result {
 		return m.talk(p, a)
 	case Take:
 		return m.take(p)
+	case Watch:
+		return m.watch(p, a)
 	case Board:
 		return m.board(p)
 	}
@@ -367,8 +428,15 @@ func (m *Match) Observe(id PlayerID, since int) (Observation, error) {
 			o.People = append(o.People, Person{ID: n.id, Name: n.name})
 		}
 	}
-	if p.job != nil {
-		o.Doing = &Doing{Kind: p.job.kind, What: p.job.what, Ends: p.job.ends}
+	for _, q := range m.inRoom(p) {
+		s := Seen{ID: q.id, Name: rivalName, Carrying: q.carrying, Doing: m.shown(p, q)}
+		if j := q.job; j != nil && j.kind == Watch && j.saw[p.id] {
+			s.Watching = j.via
+		}
+		o.Others = append(o.Others, s)
+	}
+	if j := p.job; j != nil {
+		o.Doing = &Doing{Kind: j.kind, What: j.what, Ends: j.ends, Set: j.set}
 	}
 	o.Options = m.options(p, o)
 	if since = max(since, 0); since < len(p.events) {
@@ -422,6 +490,11 @@ func (m *Match) ready(p *player) Result {
 	}
 	p.ready = true
 	for _, id := range m.order {
+		if id != p.id {
+			m.tell(m.players[id], Plain, "Your rival is ready.")
+		}
+	}
+	for _, id := range m.order {
 		if !m.players[id].ready {
 			m.tell(p, Plain, "You are ready. The clock starts when everyone is.")
 			return accept
@@ -456,19 +529,22 @@ func (m *Match) startClock() {
 }
 
 // begin puts an action in progress, unless it could not finish before the
-// ferry sails.
-func (m *Match) begin(p *player, kind Kind, what string, takes time.Duration, done func()) (*job, Result) {
+// ferry sails. Others in the room are told onlook, if it is not empty.
+func (m *Match) begin(p *player, j *job, takes time.Duration, onlook string, done func()) Result {
 	if left := m.cfg.Length - m.now; takes > left {
-		return nil, refuse(fmt.Sprintf("Too late: %s takes %s and the ferry sails in %s.", what, secs(takes), clock(left)))
+		return refuse(fmt.Sprintf("Too late: %s takes %s and the ferry sails in %s.", j.what, secs(takes), clock(left)))
 	}
-	j := &job{kind: kind, what: what, ends: m.now + takes}
+	j.ends = m.now + takes
 	j.item = m.schedule(j.ends, rankAction, func() {
 		p.job = nil
 		done()
 	})
 	p.job = j
-	m.tell(p, Plain, fmt.Sprintf("You start %s (%s).", what, secs(takes)))
-	return j, accept
+	m.tell(p, Plain, fmt.Sprintf("You start %s (%s).", j.what, secs(takes)))
+	if onlook != "" {
+		m.tellRoom(p, Plain, onlook)
+	}
+	return accept
 }
 
 func (m *Match) drop(p *player) {
@@ -508,17 +584,68 @@ func (m *Match) move(p *player, a Action) Result {
 			return refuse(fmt.Sprintf("There is no way %s from the %s. You stay where you are.", a.Dir, here))
 		}
 	}
-	to := m.roomName(exit.To)
-	_, r := m.begin(p, Move, fmt.Sprintf("walking the %s to the %s", exit.Passage, to), exit.Walk, func() {
-		p.at, p.arrivedBy = exit.To, exit.Passage
-		m.tell(p, Plain, fmt.Sprintf("You come in by the %s to the %s.", exit.Passage, to)+m.here(p))
-	})
-	return r
+	j := &job{kind: Move, what: fmt.Sprintf("walking the %s to the %s", exit.Passage, m.roomName(exit.To)),
+		shown: "setting off by the " + exit.Passage}
+	onlook := fmt.Sprintf("Your rival sets off by the %s%s.", exit.Passage, bundle(p))
+	return m.begin(p, j, exit.Walk, onlook, func() { m.arrive(p, exit) })
+}
+
+// arrive puts a walker in the room at the end of a passage. A watch set on
+// that entrance catches them if they carry the relic; everyone else watching
+// there learns what came in, and by which way.
+func (m *Match) arrive(p *player, exit town.Exit) {
+	p.at, p.arrivedBy = exit.To, exit.Passage
+	via := exit.Passage
+	var catcher *player
+	var slipped []string // what the walker learns about the watches they got past
+	for _, q := range m.inRoom(p) {
+		w := q.job
+		if w == nil || w.kind != Watch {
+			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s%s.", via, bundle(p)))
+			continue
+		}
+		set := w.setAt <= m.now
+		if !set {
+			w.saw[p.id] = true
+		}
+		switch {
+		case w.via == via && set && p.carrying && catcher == nil:
+			catcher = q
+		case w.via == via && set:
+			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s, empty-handed. You keep watching.", via))
+		case w.via == via && p.carrying:
+			m.tell(q, Warn, fmt.Sprintf("Too early: your rival comes in by the %s with a bundle before your watch is set.", via))
+			slipped = append(slipped, fmt.Sprintf("Your rival is still getting ready to watch the %s: you get through with the relic.", via))
+		case p.carrying:
+			m.tell(q, Warn, fmt.Sprintf("Missed: your rival comes in by the %s with a bundle. You are watching the %s.", via, w.via))
+			slipped = append(slipped, fmt.Sprintf("Your rival is keeping watch here, but not on the %s: you slip past with the relic.", via))
+		default:
+			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s.", via))
+		}
+	}
+	m.tell(p, Plain, fmt.Sprintf("You come in by the %s to the %s.", via, m.roomName(exit.To))+m.here(p))
+	for _, s := range slipped {
+		m.tell(p, Found, s)
+	}
+	if catcher != nil {
+		m.catch(catcher, p, via)
+	}
+}
+
+// catch moves the relic from the carrier to the watcher who caught them, and
+// ends the watch.
+func (m *Match) catch(w, c *player, via string) {
+	m.drop(w)
+	m.relicBy, w.carrying, c.carrying = w.id, true, false
+	m.trail = append(m.trail, handoff{at: m.now, from: c.id, to: w.id, via: via})
+	m.tell(w, Found, fmt.Sprintf("Caught! Your rival comes in by the %s with the relic, into your watch. It is yours now.", via))
+	m.tell(c, Warn, fmt.Sprintf("Caught! Your rival was watching the %s and takes the relic from you as you come in.", via))
 }
 
 func (m *Match) search(p *player) Result {
 	room := m.roomName(p.at)
-	_, r := m.begin(p, Search, "searching the "+room, m.cfg.Search, func() {
+	j := &job{kind: Search, what: "searching the " + room, shown: "searching the room"}
+	return m.begin(p, j, m.cfg.Search, "Your rival starts searching the room.", func() {
 		switch {
 		case p.at == m.hide.Room && m.relicBy == "":
 			p.found = true
@@ -536,7 +663,6 @@ func (m *Match) search(p *player) Result {
 			m.tell(p, Plain, fmt.Sprintf("You search the %s and find nothing hidden here.", room))
 		}
 	})
-	return r
 }
 
 func (m *Match) talk(p *player, a Action) Result {
@@ -555,15 +681,12 @@ func (m *Match) talk(p *player, a Action) Result {
 	case n.at != p.at:
 		return refuse(fmt.Sprintf("%s is not here.", upper(n.name)))
 	}
-	j, r := m.begin(p, Talk, "questioning "+n.name, m.cfg.Talk, func() {
+	j := &job{kind: Talk, what: "questioning " + n.name, shown: "questioning " + n.name, with: n}
+	return m.begin(p, j, m.cfg.Talk, "Your rival starts questioning "+n.name+".", func() {
 		line, s := n.knows.tell(m.hide)
 		m.tell(p, Plain, fmt.Sprintf("%s: “%s” Noted in your journal.", upper(n.name), line))
 		m.learn(p, n.name, s.Text)
 	})
-	if j != nil {
-		j.with = n
-	}
-	return r
 }
 
 func (m *Match) take(p *player) Result {
@@ -573,30 +696,74 @@ func (m *Match) take(p *player) Result {
 	case !p.found || p.at != m.hide.Room || m.relicBy != "":
 		return refuse("You have not found anything here to take; search first.")
 	}
-	_, r := m.begin(p, Take, "taking the relic", m.cfg.Take, func() {
+	j := &job{kind: Take, what: "taking the relic", shown: "reaching into a hiding place"}
+	return m.begin(p, j, m.cfg.Take, "", func() {
 		if m.relicBy != "" {
 			m.tell(p, Warn, "The relic is gone before you can take it.")
 			return
 		}
-		m.relicBy, p.carrying, p.tookAt = p.id, true, m.now
+		m.relicBy, p.carrying = p.id, true
+		m.trail = append(m.trail, handoff{at: m.now, to: p.id})
 		m.tell(p, Found, "You take the relic and tuck it under your coat.")
+		m.tellRoom(p, Plain, "Your rival lifts a wrapped bundle out of a hiding place.")
 	})
-	return r
+}
+
+// watch gets a player ready to watch one entrance of their room. Whoever is
+// in the room sees which entrance; whoever comes in later only sees someone
+// keeping watch.
+func (m *Match) watch(p *player, a Action) Result {
+	room := m.roomName(p.at)
+	switch {
+	case a.Via == "":
+		return refuse("Say which entrance to watch.")
+	case !slices.Contains(m.town.Entrances(p.at), a.Via):
+		return refuse(fmt.Sprintf("There is no %s into the %s.", a.Via, room))
+	case p.carrying:
+		return refuse("You carry the relic yourself; there is nobody to catch.")
+	}
+	prep := m.cfg.WatchPrep
+	if left := m.cfg.Length - m.now; prep > left {
+		return refuse(fmt.Sprintf("Too late: getting ready to watch takes %s and the ferry sails in %s.", secs(prep), clock(left)))
+	}
+	j := &job{kind: Watch, what: "getting ready to watch the " + a.Via, via: a.Via, setAt: m.now + prep,
+		until: min(m.now+prep+m.cfg.WatchFor, m.cfg.Length), saw: map[PlayerID]bool{}}
+	j.ends = j.setAt
+	j.item = m.schedule(j.setAt, rankAction, func() { m.setWatch(p, j) })
+	p.job = j
+	m.tell(p, Plain, fmt.Sprintf("You start getting ready to watch the %s (%s); then you watch it until %s.",
+		a.Via, secs(prep), clock(j.until)))
+	for _, q := range m.inRoom(p) {
+		j.saw[q.id] = true
+		m.tell(q, Plain, fmt.Sprintf("Your rival settles in to watch the %s.", a.Via))
+	}
+	return accept
+}
+
+func (m *Match) setWatch(p *player, j *job) {
+	j.set, j.ends, j.what = true, j.until, "watching the "+j.via
+	m.tell(p, Plain, fmt.Sprintf("You are watching the %s now, until %s. Whoever comes in by it with the relic is caught.",
+		j.via, clock(j.until)))
+	j.item = m.schedule(j.until, rankWatchEnd, func() {
+		p.job = nil
+		m.tell(p, Plain, fmt.Sprintf("Your watch on the %s ends.", j.via))
+	})
 }
 
 func (m *Match) board(p *player) Result {
 	if p.at != town.Dock {
 		return refuse(fmt.Sprintf("The ferry is at the Ferry Dock; you are in the %s.", m.roomName(p.at)))
 	}
-	_, r := m.begin(p, Board, "boarding the ferry", m.cfg.Board, func() {
+	j := &job{kind: Board, what: "boarding the ferry", shown: "boarding the ferry"}
+	return m.begin(p, j, m.cfg.Board, "Your rival starts boarding the ferry.", func() {
 		p.aboard, p.boardedAt = true, m.now
+		m.tellRoom(p, Plain, fmt.Sprintf("Your rival steps aboard the ferry%s.", bundle(p)))
 		if p.carrying {
 			m.tell(p, Found, fmt.Sprintf("You board the ferry with the relic under your coat. She sails at %s.", clock(m.cfg.Length)))
 		} else {
 			m.tell(p, Warn, fmt.Sprintf("You board the ferry without the relic. There is no getting off; she sails at %s.", clock(m.cfg.Length)))
 		}
 	})
-	return r
 }
 
 // walk moves a townsperson through a passage. Whoever was questioning them
@@ -632,8 +799,10 @@ func (m *Match) depart() {
 	m.state = Over
 	m.queue = nil
 	for _, id := range m.order {
+		m.players[id].job = nil
+	}
+	for _, id := range m.order {
 		p := m.players[id]
-		p.job = nil
 		p.outcome = m.outcomeFor(p)
 		m.tell(p, Final, fmt.Sprintf("The ferry sails at %s. %s", clock(m.now), p.outcome.Headline))
 	}
@@ -641,10 +810,18 @@ func (m *Match) depart() {
 
 func (m *Match) outcomeFor(p *player) *Outcome {
 	o := &Outcome{Won: p.aboard && p.carrying}
+	var winner *player
+	for _, id := range m.order {
+		if q := m.players[id]; q.aboard && q.carrying {
+			winner = q
+		}
+	}
 	where := m.roomName(p.at)
 	switch {
 	case o.Won:
 		o.Headline = "You win: you were aboard with the relic when she sailed."
+	case winner != nil:
+		o.Headline = "You lose: your rival sailed with the relic."
 	case p.aboard:
 		o.Headline = "You lose: you were aboard, but without the relic."
 	case p.carrying:
@@ -653,17 +830,49 @@ func (m *Match) outcomeFor(p *player) *Outcome {
 		o.Headline = "You lose: she sailed without you and without the relic."
 	}
 	o.Facts = append(o.Facts, fmt.Sprintf("The ferry sailed at %s.", clock(m.cfg.Length)))
-	if p.aboard {
-		o.Facts = append(o.Facts, fmt.Sprintf("You boarded at %s.", clock(p.boardedAt)))
-	} else {
-		o.Facts = append(o.Facts, fmt.Sprintf("You were in the %s, not aboard.", where))
+	for _, id := range m.order {
+		q := m.players[id]
+		who := "You"
+		if q != p {
+			who = upper(rivalName)
+		}
+		if q.aboard {
+			o.Facts = append(o.Facts, fmt.Sprintf("%s boarded at %s.", who, clock(q.boardedAt)))
+		} else {
+			o.Facts = append(o.Facts, fmt.Sprintf("%s %s in the %s, not aboard.", who, was(q == p), m.roomName(q.at)))
+		}
 	}
-	if p.carrying {
-		o.Facts = append(o.Facts, fmt.Sprintf("You took the relic at %s.", clock(p.tookAt)))
+	for _, h := range m.trail {
+		switch {
+		case h.from == "":
+			o.Facts = append(o.Facts, fmt.Sprintf("%s took the relic from its hiding place at %s.", m.who(p, h.to), clock(h.at)))
+		case h.to == p.id:
+			o.Facts = append(o.Facts, fmt.Sprintf("You caught your rival at the %s at %s and took the relic.", h.via, clock(h.at)))
+		default:
+			o.Facts = append(o.Facts, fmt.Sprintf("Your rival caught you at the %s at %s and took the relic.", h.via, clock(h.at)))
+		}
+	}
+	if winner == nil && len(m.order) > 1 {
+		o.Facts = append(o.Facts, "Nobody was aboard with the relic, so you both lose.")
 	}
 	o.Facts = append(o.Facts, fmt.Sprintf("The relic was hidden in the %s, %s (seed %d).",
 		m.roomName(m.hide.Room), m.hide.Spot, m.cfg.Seed))
 	return o
+}
+
+// who names a player as the viewer says it at the start of a sentence.
+func (m *Match) who(viewer *player, id PlayerID) string {
+	if id == viewer.id {
+		return "You"
+	}
+	return upper(rivalName)
+}
+
+func was(you bool) string {
+	if you {
+		return "were"
+	}
+	return "was"
 }
 
 func (m *Match) options(p *player, o Observation) []Option {
@@ -687,7 +896,50 @@ func (m *Match) options(p *player, o Observation) []Option {
 	if p.at == town.Dock {
 		out = append(out, Option{ID: "board", Label: "board the ferry", Takes: m.cfg.Board, Action: Action{Kind: Board}})
 	}
+	if len(m.order) > 1 && !p.carrying {
+		until := min(m.now+m.cfg.WatchPrep+m.cfg.WatchFor, m.cfg.Length)
+		for _, e := range o.Exits {
+			out = append(out, Option{ID: "watch:" + e.Passage, Label: "watch the " + e.Passage, Takes: m.cfg.WatchPrep,
+				Until: until, Action: Action{Kind: Watch, Via: e.Passage}})
+		}
+	}
 	return out
+}
+
+// inRoom lists the other players in p's room.
+func (m *Match) inRoom(p *player) []*player {
+	var out []*player
+	for _, id := range m.order {
+		if q := m.players[id]; q != p && q.at == p.at {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// shown is what viewer can see q doing.
+func (m *Match) shown(viewer, q *player) string {
+	j := q.job
+	switch {
+	case q.aboard:
+		return "aboard the ferry"
+	case j == nil:
+		return ""
+	case j.kind != Watch:
+		return j.shown
+	case !j.saw[viewer.id]:
+		return "keeping watch"
+	case j.set:
+		return "watching the " + j.via
+	}
+	return "getting ready to watch the " + j.via
+}
+
+func bundle(p *player) string {
+	if p.carrying {
+		return ", carrying a wrapped bundle"
+	}
+	return ""
 }
 
 func (m *Match) tell(p *player, tone Tone, text string) {
@@ -697,6 +949,13 @@ func (m *Match) tell(p *player, tone Tone, text string) {
 func (m *Match) tellAll(tone Tone, text string) {
 	for _, id := range m.order {
 		m.tell(m.players[id], tone, text)
+	}
+}
+
+// tellRoom tells the other players in p's room.
+func (m *Match) tellRoom(p *player, tone Tone, text string) {
+	for _, q := range m.inRoom(p) {
+		m.tell(q, tone, text)
 	}
 }
 
@@ -715,8 +974,8 @@ func (m *Match) roomName(id town.RoomID) string {
 	return r.Name
 }
 
-// here names the townsfolk in the player's room, as a sentence with a
-// leading space, or "".
+// here names who else is in the player's room, as sentences with a leading
+// space, or "".
 func (m *Match) here(p *player) string {
 	var names []string
 	for _, n := range m.people {
@@ -724,13 +983,29 @@ func (m *Match) here(p *player) string {
 			names = append(names, n.name)
 		}
 	}
+	var s string
 	switch len(names) {
 	case 0:
-		return ""
 	case 1:
-		return " " + upper(names[0]) + " is here."
+		s = " " + upper(names[0]) + " is here."
+	default:
+		s = " " + upper(strings.Join(names[:len(names)-1], ", ")+" and "+names[len(names)-1]) + " are here."
 	}
-	return " " + upper(strings.Join(names[:len(names)-1], ", ")+" and "+names[len(names)-1]) + " are here."
+	for _, q := range m.inRoom(p) {
+		var bits []string
+		if q.carrying {
+			bits = append(bits, "carrying a wrapped bundle")
+		}
+		if d := m.shown(p, q); d != "" {
+			bits = append(bits, d)
+		}
+		s += " " + upper(rivalName) + " is here"
+		if len(bits) > 0 {
+			s += ", " + strings.Join(bits, " and ")
+		}
+		s += "."
+	}
+	return s
 }
 
 // clock shows match time as m:ss.

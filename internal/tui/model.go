@@ -158,7 +158,9 @@ func (m Model) key(k string) (tea.Model, tea.Cmd) {
 			m.note(match.Warn, "Nothing is picked: use up / down to pick an action.")
 		}
 	case "t":
-		m.nextPerson()
+		m.nextOf(match.Talk, "There is nobody here to question.")
+	case "c":
+		m.nextOf(match.Watch, "There is no entrance to watch: a solo match has nobody to catch.")
 	case "n":
 		m.do(match.Action{Kind: match.Move, Dir: town.North})
 	case "e":
@@ -202,19 +204,20 @@ func (m *Model) step(d int) {
 	}
 }
 
-// nextPerson picks the next person to question; enter still has to confirm.
-func (m *Model) nextPerson() {
-	var talks []string
+// nextOf picks the next option of a kind (a person to question, an
+// entrance to watch); enter still has to confirm.
+func (m *Model) nextOf(k match.Kind, none string) {
+	var ids []string
 	for _, o := range m.obs.Options {
-		if o.Action.Kind == match.Talk {
-			talks = append(talks, o.ID)
+		if o.Action.Kind == k {
+			ids = append(ids, o.ID)
 		}
 	}
-	if len(talks) == 0 {
-		m.note(match.Warn, "There is nobody here to question.")
+	if len(ids) == 0 {
+		m.note(match.Warn, none)
 		return
 	}
-	m.sel = talks[(slices.Index(talks, m.sel)+1)%len(talks)]
+	m.sel = ids[(slices.Index(ids, m.sel)+1)%len(ids)]
 }
 
 func (m *Model) do(a match.Action) {
@@ -257,6 +260,14 @@ const actionsWidth = 50
 // rows. Below it the top shrinks to one box.
 const minFeed = 5
 
+// minEvents is how many event rows the one-box layout keeps by showing fewer
+// actions (enough for a watch message at 44 columns), as long as at least
+// minActions actions still show.
+const (
+	minEvents  = 3
+	minActions = 4
+)
+
 // View implements tea.Model.
 func (m Model) View() tea.View {
 	w := max(m.width, 30)
@@ -275,19 +286,19 @@ func (m Model) View() tea.View {
 		room := boxStyle.Width(w).Render(m.roomText(w - boxChrome))
 		top = lipgloss.JoinVertical(lipgloss.Left, side, room)
 		if m.height-lipgloss.Height(header)-lipgloss.Height(top) < minFeed {
-			// short too: one box, room name over the actions
-			top = boxStyle.Width(w).Render(m.compactText(w - boxChrome))
+			// short too: one box, room name over as many actions as leave
+			// minEvents rows of events, but never fewer than minActions
+			rows := max(m.height-lipgloss.Height(header)-3-(3+minEvents), minActions)
+			top = boxStyle.Width(w).Render(m.compactText(w-boxChrome, rows))
 		}
 	}
 	rest := max(m.height-lipgloss.Height(header)-lipgloss.Height(top)-2, 2)
-	var bottom string
-	if m.help {
-		bottom = boxStyle.Width(w).Render(helpText)
-	} else {
-		bottom = boxStyle.Width(w).Render(m.paneText(w-boxChrome, rest))
-	}
+	bottom := boxStyle.Width(w).Render(m.paneText(w-boxChrome, rest))
 	out := lipgloss.JoinVertical(lipgloss.Left, header, top, bottom)
-	if m.height > 0 && m.height-lipgloss.Height(header)-lipgloss.Height(top) < 3 && !m.help {
+	switch {
+	case m.help:
+		out = lipgloss.JoinVertical(lipgloss.Left, header, boxStyle.Width(w).Render(helpText)) // help takes the whole screen
+	case m.height > 0 && m.height-lipgloss.Height(header)-lipgloss.Height(top) < 3:
 		out = lipgloss.JoinVertical(lipgloss.Left, header, top) // no room for even one event
 	}
 	if rows := strings.Split(out, "\n"); m.height > 0 && len(rows) > m.height {
@@ -333,7 +344,7 @@ func (m Model) header(w int) string {
 			style = bellHeader
 		}
 		if d := o.Doing; d != nil {
-			parts = append(parts, verb(d.Kind)+" "+secs(d.Ends-o.Clock))
+			parts = append(parts, verb(d)+" "+secs(d.Ends-o.Clock))
 		}
 		parts = append(parts, o.Room.Name)
 		if o.Aboard {
@@ -360,8 +371,8 @@ func (m Model) header(w int) string {
 	return style.Render(left + strings.Repeat(" ", gap) + right)
 }
 
-func verb(k match.Kind) string {
-	switch k {
+func verb(d *match.Doing) string {
+	switch d.Kind {
 	case match.Move:
 		return "walking"
 	case match.Search:
@@ -372,8 +383,13 @@ func verb(k match.Kind) string {
 		return "taking"
 	case match.Board:
 		return "boarding"
+	case match.Watch:
+		if d.Set {
+			return "watching"
+		}
+		return "getting ready to watch"
 	}
-	return string(k)
+	return string(d.Kind)
 }
 
 func (m Model) roomText(w int) string {
@@ -403,14 +419,29 @@ func (m Model) peopleLine() string {
 	for _, p := range m.obs.People {
 		names = append(names, p.Name)
 	}
+	for _, s := range m.obs.Others {
+		var bits []string
+		if s.Carrying {
+			bits = append(bits, "carrying a wrapped bundle")
+		}
+		if s.Doing != "" {
+			bits = append(bits, s.Doing)
+		}
+		if len(bits) > 0 {
+			names = append(names, s.Name+" ("+strings.Join(bits, ", ")+")")
+		} else {
+			names = append(names, s.Name)
+		}
+	}
 	if len(names) == 0 {
 		return "Nobody else is here."
 	}
 	return "Here: " + strings.Join(names, ", ") + "."
 }
 
-// compactText is the one top box of a short screen: room, then actions.
-func (m Model) compactText(w int) string {
+// compactText is the one top box of a short screen: room, then at most rows
+// actions, scrolled to keep the pick in view.
+func (m Model) compactText(w, rows int) string {
 	if m.obs.Outcome != nil {
 		return m.resultText(w)
 	}
@@ -418,7 +449,29 @@ func (m Model) compactText(w int) string {
 	if m.obs.Carrying {
 		head += foundStyle.Render(" · relic")
 	}
-	return head + "\n" + strings.TrimSuffix(m.optionRows(w), "\n") + m.aboardLine(w)
+	for _, s := range m.obs.Others {
+		if s.Carrying {
+			head += warnStyle.Render(" · rival with bundle")
+		} else {
+			head += " · rival here"
+		}
+	}
+	ops := m.obs.Options
+	shown, more := len(ops), ""
+	if shown > rows {
+		if mark := fmt.Sprintf(" · %d more ↕", len(ops)-rows); lipgloss.Width(head)+lipgloss.Width(mark) <= w {
+			head += faintStyle.Render(mark)
+			shown = rows
+		} else {
+			shown = max(rows-1, 1)
+			more = "\n" + faintStyle.Render(truncate(fmt.Sprintf("  %d more: up / down", len(ops)-shown), w))
+		}
+	}
+	start := 0
+	if i := m.picked(); i >= shown {
+		start = i - shown + 1
+	}
+	return head + "\n" + strings.TrimSuffix(m.optionRows(w, start, start+shown), "\n") + more + m.aboardLine(w)
 }
 
 func (m Model) sideText(w int) string {
@@ -430,7 +483,7 @@ func (m Model) sideText(w int) string {
 	if d := m.obs.Doing; d != nil {
 		b.WriteString(bellStyle.Render(wrap(fmt.Sprintf("Now %s, %s left. x stops.", d.What, secs(d.Ends-m.obs.Clock)), w)) + "\n")
 	}
-	b.WriteString(m.optionRows(w))
+	b.WriteString(m.optionRows(w, 0, len(m.obs.Options)))
 	b.WriteString(strings.TrimPrefix(m.aboardLine(w), "\n"))
 	hint := "enter does the picked action"
 	if m.obs.State == match.Waiting {
@@ -449,9 +502,10 @@ func (m Model) aboardLine(w int) string {
 	return "\n" + wrap(fmt.Sprintf("Aboard. She sails at %s; nothing to do but wait.", clock(m.obs.Departs)), w)
 }
 
-func (m Model) optionRows(w int) string {
+// optionRows renders the options from index from up to to.
+func (m Model) optionRows(w, from, to int) string {
 	var b strings.Builder
-	for _, o := range m.obs.Options {
+	for _, o := range m.obs.Options[from:to] {
 		row := optionRow(o, w-2)
 		if o.ID == m.sel {
 			b.WriteString(pickStyle.Render("> "+row) + "\n")
@@ -470,6 +524,12 @@ func optionRow(o match.Option, w int) string {
 	}
 	row := keyFor(o) + "  " + label
 	takes := short(o.Takes)
+	if o.Action.Kind == match.Watch {
+		takes += ", ends " + clock(o.Until)
+		if lipgloss.Width(row)+2+lipgloss.Width(takes) > w {
+			row = keyFor(o) + "  watch " + o.Action.Via // keep the end time on a narrow screen
+		}
+	}
 	if gap := w - lipgloss.Width(row) - lipgloss.Width(takes); gap >= 2 {
 		return row + strings.Repeat(" ", gap) + takes
 	}
@@ -488,6 +548,8 @@ func keyFor(o match.Option) string {
 		return "g"
 	case match.Board:
 		return "b"
+	case match.Watch:
+		return "c"
 	}
 	return " "
 }
@@ -594,6 +656,7 @@ const helpText = `Keys
   n e s w     walk north / east / south / west
   up / down   pick an action (also k / j); enter does it
   t           pick the next person to question
+  c           pick the next entrance to watch
   f search    g take the relic    b board the ferry
   x           stop what you are doing
   r           start the clock
@@ -604,7 +667,9 @@ Rules
   happens when it finishes, and you do one at a time.
   An action that would finish after the ferry sails is
   refused; one that finishes as she sails still counts.
-  Boarding is final. Be aboard with the relic to win.`
+  Boarding is final. Be aboard with the relic to win.
+  A watch takes 10s to set, then lasts 60s. It catches
+  a rival who comes in by that entrance with the relic.`
 
 func wrap(s string, w int) string { return lipgloss.NewStyle().Width(max(w, 1)).Render(s) }
 

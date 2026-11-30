@@ -18,20 +18,41 @@ type rig struct {
 	t     *testing.T
 	m     Model
 	clock *match.FakeClock
+	ctx   context.Context
+	host  *match.Host
 }
 
-func newRig(t *testing.T, cfg match.Config, w, h int) *rig {
+func newRig(t *testing.T, cfg match.Config, w, h int, players ...match.PlayerID) *rig {
 	t.Helper()
 	clock := match.NewFakeClock()
-	mt, err := match.New(cfg, clock)
+	mt, err := match.New(cfg, clock, players...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	r := &rig{t: t, clock: clock, m: New(ctx, match.Run(ctx, mt), match.You)}
+	host := match.Run(ctx, mt)
+	r := &rig{t: t, clock: clock, ctx: ctx, host: host, m: New(ctx, host, match.You)}
 	r.send(tea.WindowSizeMsg{Width: w, Height: h})
 	return r
+}
+
+// newDuelRig is a match against a rival the test moves by hand; the rival
+// is ready.
+func newDuelRig(t *testing.T, cfg match.Config, w, h int) *rig {
+	t.Helper()
+	r := newRig(t, cfg, w, h, match.You, match.Rival)
+	r.rival(match.Action{Kind: match.Ready})
+	return r
+}
+
+func (r *rig) rival(a match.Action) {
+	r.t.Helper()
+	res, err := r.host.Do(r.ctx, match.Rival, a)
+	if err != nil || !res.OK {
+		r.t.Fatalf("rival %+v: %v %s", a, err, res.Reason)
+	}
+	r.send(tickMsg{})
 }
 
 func (r *rig) send(msg tea.Msg) tea.Cmd {
