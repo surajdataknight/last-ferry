@@ -151,7 +151,18 @@ type Event struct {
 	At   time.Duration
 	Tone Tone
 	Text string
+
+	// for screens that draw the town: who the event shows coming, going or
+	// speaking (a townsperson's id, or "rival"), the passage they came in
+	// (In) or left by, and what they said to you
+	Who  string
+	Via  string
+	In   bool
+	Said string
 }
+
+// rivalWho is the other player in an event's Who.
+const rivalWho = "rival"
 
 // Entry is one line in a player's clue journal.
 type Entry struct {
@@ -182,14 +193,20 @@ type Seen struct {
 	Carrying bool   // a wrapped bundle under their arm: the relic
 	Doing    string // what they are visibly doing; "" when idle
 	Watching string // the entrance they watch, if you saw the watch prepared
+
+	// a walk they set off on in front of you: the passage, its start and end
+	Via         string
+	Since, Ends time.Duration
 }
 
 // Doing is the action a player has in progress.
 type Doing struct {
-	Kind Kind
-	What string
-	Ends time.Duration // for a watch: when the preparation ends, then when the watch does
-	Set  bool          // a watch that is set and catching
+	Kind  Kind
+	What  string
+	Since time.Duration // when it started; for a watch, when the current phase did
+	Ends  time.Duration // for a watch: when the preparation ends, then when the watch does
+	Set   bool          // a watch that is set and catching
+	Via   string        // the passage of a walk or a watch
 }
 
 // Option is an action the player can ask for here. ID stays the same while
@@ -200,6 +217,23 @@ type Option struct {
 	Takes  time.Duration
 	Until  time.Duration // a watch: the match time it would end if started now
 	Action Action
+}
+
+// Map is the part of the town a player has found: the rooms they have stood
+// in, the passages out of those rooms, and the rooms at the far end of them.
+// It only grows, and each player has their own.
+type Map struct {
+	Width, Height int // how far the whole town's drawing reaches
+	Rooms         []MapRoom
+	Passages      []town.Passage
+}
+
+// MapRoom is a room on a player's map.
+type MapRoom struct {
+	ID   town.RoomID
+	Name string
+	X, Y int
+	Been bool // stood in; otherwise only seen at the far end of a passage
 }
 
 // Outcome is a player's frozen result.
@@ -231,11 +265,13 @@ type Observation struct {
 	Events    []Event // the player's events after the cursor asked for
 	Cursor    int     // Seq of the player's newest event
 	Outcome   *Outcome
+	Map       Map
 }
 
 type player struct {
 	id        PlayerID
 	at        town.RoomID
+	been      map[town.RoomID]bool // every room they have stood in
 	arrivedBy string
 	ready     bool
 	found     bool // has seen the relic in its hiding place
@@ -252,6 +288,7 @@ type job struct {
 	kind  Kind
 	what  string        // as the player sees it
 	shown string        // as others in the room see it
+	start time.Duration // when it started; for a watch, when the current phase did
 	ends  time.Duration // when it finishes; for a watch, when the current phase does
 	item  *item
 	with  *local // the person being questioned
@@ -338,7 +375,7 @@ func New(cfg Config, clock Clock, players ...PlayerID) (*Match, error) {
 		if m.players[id] != nil {
 			return nil, fmt.Errorf("player %q given twice", id)
 		}
-		m.players[id] = &player{id: id, at: town.Market}
+		m.players[id] = &player{id: id, at: town.Market, been: map[town.RoomID]bool{town.Market: true}}
 		m.order = append(m.order, id)
 	}
 	ready := "when you are ready"
@@ -435,10 +472,13 @@ func (m *Match) Observe(id PlayerID, since int) (Observation, error) {
 		if j := q.job; j != nil && j.kind == Watch && j.saw[p.id] {
 			s.Watching = j.via
 		}
+		if j := q.job; j != nil && j.kind == Move {
+			s.Via, s.Since, s.Ends = j.via, j.start, j.ends
+		}
 		o.Others = append(o.Others, s)
 	}
 	if j := p.job; j != nil {
-		o.Doing = &Doing{Kind: j.kind, What: j.what, Ends: j.ends, Set: j.set}
+		o.Doing = &Doing{Kind: j.kind, What: j.what, Since: j.start, Ends: j.ends, Set: j.set, Via: j.via}
 	}
 	o.Options = m.options(p, o)
 	if since = max(since, 0); since < len(p.events) {
@@ -449,7 +489,27 @@ func (m *Match) Observe(id PlayerID, since int) (Observation, error) {
 		out.Facts = slices.Clone(out.Facts)
 		o.Outcome = &out
 	}
+	o.Map = m.mapFor(p)
 	return o, nil
+}
+
+// mapFor draws what p has found of the town.
+func (m *Match) mapFor(p *player) Map {
+	w, h := m.town.Size()
+	out := Map{Width: w, Height: h}
+	seen := map[town.RoomID]bool{}
+	for _, ps := range m.town.Passages() {
+		if p.been[ps.A] || p.been[ps.B] {
+			out.Passages = append(out.Passages, ps)
+			seen[ps.A], seen[ps.B] = true, true
+		}
+	}
+	for _, r := range m.town.Rooms() {
+		if p.been[r.ID] || seen[r.ID] {
+			out.Rooms = append(out.Rooms, MapRoom{ID: r.ID, Name: r.Name, X: r.X, Y: r.Y, Been: p.been[r.ID]})
+		}
+	}
+	return out
 }
 
 // Joined tells the other players that a player has connected to the match,
@@ -556,7 +616,7 @@ func (m *Match) begin(p *player, j *job, takes time.Duration, onlook string, don
 	if left := m.cfg.Length - m.now; takes > left {
 		return refuse(fmt.Sprintf("Too late: %s takes %s and the ferry sails in %s.", j.what, secs(takes), clock(left)))
 	}
-	j.ends = m.now + takes
+	j.start, j.ends = m.now, m.now+takes
 	j.item = m.schedule(j.ends, rankAction, func() {
 		p.job = nil
 		done()
@@ -607,7 +667,7 @@ func (m *Match) move(p *player, a Action) Result {
 		}
 	}
 	j := &job{kind: Move, what: fmt.Sprintf("walking the %s to the %s", exit.Passage, m.roomName(exit.To)),
-		shown: "setting off by the " + exit.Passage}
+		shown: "setting off by the " + exit.Passage, via: exit.Passage}
 	onlook := fmt.Sprintf("Your rival sets off by the %s%s.", exit.Passage, bundle(p))
 	return m.begin(p, j, exit.Walk, onlook, func() { m.arrive(p, exit) })
 }
@@ -617,13 +677,17 @@ func (m *Match) move(p *player, a Action) Result {
 // there learns what came in, and by which way.
 func (m *Match) arrive(p *player, exit town.Exit) {
 	p.at, p.arrivedBy = exit.To, exit.Passage
+	p.been[exit.To] = true
 	via := exit.Passage
 	var catcher *player
 	var slipped []string // what the walker learns about the watches they got past
 	for _, q := range m.inRoom(p) {
+		comes := func(tone Tone, text string) {
+			m.show(q, Event{Tone: tone, Text: text, Who: rivalWho, Via: via, In: true})
+		}
 		w := q.job
 		if w == nil || w.kind != Watch {
-			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s%s.", via, bundle(p)))
+			comes(Plain, fmt.Sprintf("Your rival comes in by the %s%s.", via, bundle(p)))
 			continue
 		}
 		set := w.setAt <= m.now
@@ -634,15 +698,15 @@ func (m *Match) arrive(p *player, exit town.Exit) {
 		case w.via == via && set && p.carrying && catcher == nil:
 			catcher = q
 		case w.via == via && set:
-			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s, empty-handed. You keep watching.", via))
+			comes(Plain, fmt.Sprintf("Your rival comes in by the %s, empty-handed. You keep watching.", via))
 		case w.via == via && p.carrying:
-			m.tell(q, Warn, fmt.Sprintf("Too early: your rival comes in by the %s with a bundle before your watch is set.", via))
+			comes(Warn, fmt.Sprintf("Too early: your rival comes in by the %s with a bundle before your watch is set.", via))
 			slipped = append(slipped, fmt.Sprintf("Your rival is still getting ready to watch the %s: you get through with the relic.", via))
 		case p.carrying:
-			m.tell(q, Warn, fmt.Sprintf("Missed: your rival comes in by the %s with a bundle. You are watching the %s.", via, w.via))
+			comes(Warn, fmt.Sprintf("Missed: your rival comes in by the %s with a bundle. You are watching the %s.", via, w.via))
 			slipped = append(slipped, fmt.Sprintf("Your rival is keeping watch here, but not on the %s: you slip past with the relic.", via))
 		default:
-			m.tell(q, Plain, fmt.Sprintf("Your rival comes in by the %s.", via))
+			comes(Plain, fmt.Sprintf("Your rival comes in by the %s.", via))
 		}
 	}
 	m.tell(p, Plain, fmt.Sprintf("You come in by the %s to the %s.", via, m.roomName(exit.To))+m.here(p))
@@ -660,7 +724,8 @@ func (m *Match) catch(w, c *player, via string) {
 	m.drop(w)
 	m.relicBy, w.carrying, c.carrying = w.id, true, false
 	m.trail = append(m.trail, handoff{at: m.now, from: c.id, to: w.id, via: via})
-	m.tell(w, Found, fmt.Sprintf("Caught! Your rival comes in by the %s with the relic, into your watch. It is yours now.", via))
+	m.show(w, Event{Tone: Found, Text: fmt.Sprintf("Caught! Your rival comes in by the %s with the relic, into your watch. It is yours now.", via),
+		Who: rivalWho, Via: via, In: true})
 	m.tell(c, Warn, fmt.Sprintf("Caught! Your rival was watching the %s and takes the relic from you as you come in.", via))
 }
 
@@ -706,7 +771,7 @@ func (m *Match) talk(p *player, a Action) Result {
 	j := &job{kind: Talk, what: "questioning " + n.name, shown: "questioning " + n.name, with: n}
 	return m.begin(p, j, m.cfg.Talk, "Your rival starts questioning "+n.name+".", func() {
 		line, s := n.knows.tell(m.hide)
-		m.tell(p, Plain, fmt.Sprintf("%s: “%s” Noted in your journal.", upper(n.name), line))
+		m.show(p, Event{Tone: Plain, Text: fmt.Sprintf("%s: “%s” Noted in your journal.", upper(n.name), line), Who: n.id, Said: line})
 		m.learn(p, n.name, s.Text)
 	})
 }
@@ -748,7 +813,7 @@ func (m *Match) watch(p *player, a Action) Result {
 	if left := m.cfg.Length - m.now; prep > left {
 		return refuse(fmt.Sprintf("Too late: getting ready to watch takes %s and the ferry sails in %s.", secs(prep), clock(left)))
 	}
-	j := &job{kind: Watch, what: "getting ready to watch the " + a.Via, via: a.Via, setAt: m.now + prep,
+	j := &job{kind: Watch, what: "getting ready to watch the " + a.Via, via: a.Via, start: m.now, setAt: m.now + prep,
 		until: min(m.now+prep+m.cfg.WatchFor, m.cfg.Length), saw: map[PlayerID]bool{}}
 	j.ends = j.setAt
 	j.item = m.schedule(j.setAt, rankAction, func() { m.setWatch(p, j) })
@@ -763,7 +828,7 @@ func (m *Match) watch(p *player, a Action) Result {
 }
 
 func (m *Match) setWatch(p *player, j *job) {
-	j.set, j.ends, j.what = true, j.until, "watching the "+j.via
+	j.set, j.start, j.ends, j.what = true, j.setAt, j.until, "watching the "+j.via
 	m.tell(p, Plain, fmt.Sprintf("You are watching the %s now, until %s. Whoever comes in by it with the relic is caught.",
 		j.via, clock(j.until)))
 	j.item = m.schedule(j.until, rankWatchEnd, func() {
@@ -808,11 +873,13 @@ func (m *Match) walk(n *local, via string) {
 		switch {
 		case p.job != nil && p.job.with == n:
 			m.drop(p)
-			m.tell(p, Warn, fmt.Sprintf("%s walks off by the %s before answering you.", upper(n.name), via))
+			m.show(p, Event{Tone: Warn, Text: fmt.Sprintf("%s walks off by the %s before answering you.", upper(n.name), via),
+				Who: n.id, Via: via})
 		case p.at == from:
-			m.tell(p, Plain, fmt.Sprintf("%s leaves by the %s.", upper(n.name), via))
+			m.show(p, Event{Tone: Plain, Text: fmt.Sprintf("%s leaves by the %s.", upper(n.name), via), Who: n.id, Via: via})
 		case p.at == exit.To:
-			m.tell(p, Plain, fmt.Sprintf("%s comes in by the %s.", upper(n.name), via))
+			m.show(p, Event{Tone: Plain, Text: fmt.Sprintf("%s comes in by the %s.", upper(n.name), via), Who: n.id, Via: via,
+				In: true})
 		}
 	}
 }
@@ -965,7 +1032,13 @@ func bundle(p *player) string {
 }
 
 func (m *Match) tell(p *player, tone Tone, text string) {
-	p.events = append(p.events, Event{Seq: len(p.events) + 1, At: m.now, Tone: tone, Text: text})
+	m.show(p, Event{Tone: tone, Text: text})
+}
+
+// show adds an event to p's list, numbered and timed now.
+func (m *Match) show(p *player, e Event) {
+	e.Seq, e.At = len(p.events)+1, m.now
+	p.events = append(p.events, e)
 }
 
 func (m *Match) tellAll(tone Tone, text string) {

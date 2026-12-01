@@ -17,7 +17,7 @@ func TestPortIsConsistent(t *testing.T) {
 }
 
 func TestNewRejectsBrokenMaps(t *testing.T) {
-	rooms := []Room{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	rooms := []Room{{ID: "a"}, {ID: "b", X: 2}, {ID: "c", X: 4}}
 	cases := map[string][]Passage{
 		"unknown room":     {{Name: "p", A: "a", FromA: North, B: "zz", FromB: South, Walk: time.Second}},
 		"direction reused": {{Name: "p", A: "a", FromA: North, B: "b", FromB: South, Walk: time.Second}, {Name: "q", A: "a", FromA: North, B: "c", FromB: South, Walk: time.Second}},
@@ -29,6 +29,41 @@ func TestNewRejectsBrokenMaps(t *testing.T) {
 		if _, err := New(rooms, passages); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
+	}
+	ok := []Passage{{Name: "p", A: "a", FromA: East, B: "b", FromB: West, Walk: time.Second}}
+	if _, err := New(rooms[:2], ok); err != nil {
+		t.Fatalf("a good two-room map: %v", err)
+	}
+	if _, err := New([]Room{{ID: "a"}, {ID: "b"}}, ok); err == nil {
+		t.Error("two rooms in the same spot: want an error")
+	}
+}
+
+// TestDrawingMatchesDirections checks the drawn map against the compass: a
+// passage that leaves a room northward leads to a room drawn further north.
+func TestDrawingMatchesDirections(t *testing.T) {
+	town := Port()
+	ahead := func(from, to Room, d Dir) bool {
+		switch d {
+		case North:
+			return to.Y < from.Y
+		case South:
+			return to.Y > from.Y
+		case East:
+			return to.X > from.X
+		}
+		return to.X < from.X
+	}
+	for _, p := range town.Passages() {
+		a, _ := town.Room(p.A)
+		b, _ := town.Room(p.B)
+		if !ahead(a, b, p.FromA) || !ahead(b, a, p.FromB) {
+			t.Errorf("%q: %s at %d,%d and %s at %d,%d disagree with %s / %s",
+				p.Name, a.ID, a.X, a.Y, b.ID, b.X, b.Y, p.FromA, p.FromB)
+		}
+	}
+	if w, h := town.Size(); w != 6 || h != 4 {
+		t.Errorf("map size %d x %d, want 6 x 4", w, h)
 	}
 }
 

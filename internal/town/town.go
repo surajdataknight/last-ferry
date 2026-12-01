@@ -30,6 +30,9 @@ type Room struct {
 	ID          RoomID
 	Name        string
 	Description string
+	// X and Y place the room on a drawn map, X to the east and Y to the
+	// south. Neighbouring rooms are 2 apart, so a room can sit halfway.
+	X, Y int
 }
 
 // Passage joins two rooms. Its name is the same from both sides and is the
@@ -116,6 +119,17 @@ func (t *Town) validate() error {
 	if len(t.order) == 0 {
 		return errors.New("town has no rooms")
 	}
+	spots := map[[2]int]RoomID{}
+	for _, id := range t.order {
+		r := t.rooms[id]
+		if r.X < 0 || r.Y < 0 {
+			return fmt.Errorf("room %q is off the map at %d,%d", id, r.X, r.Y)
+		}
+		if other, taken := spots[[2]int{r.X, r.Y}]; taken {
+			return fmt.Errorf("rooms %q and %q are drawn in the same spot", other, id)
+		}
+		spots[[2]int{r.X, r.Y}] = id
+	}
 	seen := map[RoomID]bool{t.order[0]: true}
 	queue := []RoomID{t.order[0]}
 	for len(queue) > 0 {
@@ -158,6 +172,19 @@ func (t *Town) Rooms() []Room {
 		out = append(out, t.rooms[id])
 	}
 	return out
+}
+
+// Size is how far the drawn map reaches: the largest X and Y of any room.
+func (t *Town) Size() (w, h int) {
+	for _, r := range t.rooms {
+		w, h = max(w, r.X), max(h, r.Y)
+	}
+	return w, h
+}
+
+// Passages returns every passage in authored order.
+func (t *Town) Passages() []Passage {
+	return append([]Passage(nil), t.passages...)
 }
 
 // Exits lists the ways out of a room in compass order.

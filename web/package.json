@@ -1,0 +1,20 @@
+{
+  "name": "last-ferry-page",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "The browser page of Last Ferry, built into internal/web/dist.",
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "build": "npm run check && vite build && node fingerprint.js"
+  },
+  "devDependencies": {
+    "@fontsource/overpass": "5.3.0",
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "@tsconfig/svelte": "5.0.9",
+    "svelte": "5.59.2",
+    "svelte-check": "4.7.9",
+    "typescript": "6.0.3",
+    "vite": "8.4.0"
+  }
+}
