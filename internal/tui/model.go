@@ -42,7 +42,8 @@ type Model struct {
 	scroll   int
 	journal  bool // show the journal instead of the events
 	help     bool
-	quitting bool // asking whether to leave a running match
+	quitting bool   // asking whether to leave a running match
+	rivalAt  string // where a rival connects, shown until the clock starts
 
 	width, height int
 }
@@ -51,6 +52,13 @@ type Model struct {
 func New(ctx context.Context, g Game, me match.PlayerID) Model {
 	m := Model{ctx: ctx, game: g, me: me, width: 80, height: 24}
 	m.refresh()
+	return m
+}
+
+// WithRivalAddress shows where the rival connects until the clock starts.
+func (m Model) WithRivalAddress(url string) Model {
+	m.rivalAt = url
+	m.note(match.Plain, "Waiting for your rival to connect at "+url+". Press r when you are ready.")
 	return m
 }
 
@@ -222,7 +230,11 @@ func (m *Model) nextOf(k match.Kind, none string) {
 
 func (m *Model) do(a match.Action) {
 	if m.obs.State == match.Waiting && a.Kind != match.Ready {
-		m.note(match.Warn, "The clock has not started: press r when you are ready.")
+		if m.obs.Ready {
+			m.note(match.Warn, "The clock has not started: it starts when your rival is ready.")
+		} else {
+			m.note(match.Warn, "The clock has not started: press r when you are ready.")
+		}
 		return
 	}
 	r, err := m.game.Do(m.ctx, m.me, a)
@@ -337,6 +349,14 @@ func (m Model) header(w int) string {
 		style = bellHeader
 	case o.State == match.Waiting:
 		parts = []string{countdown(o.Departs) + " to the ferry", "clock stopped: press r to start"}
+		if o.Ready {
+			parts[1] = "waiting for your rival"
+		} else if m.rivalAt != "" {
+			parts[1] = "press r to start"
+		}
+		if m.rivalAt != "" {
+			parts = append(parts, "rival: "+m.rivalAt)
+		}
 	case o.State == match.Running:
 		parts = []string{countdown(o.Departs-o.Clock) + " to the ferry"}
 		if b := m.recentBell(); b != "" {
@@ -486,7 +506,10 @@ func (m Model) sideText(w int) string {
 	b.WriteString(m.optionRows(w, 0, len(m.obs.Options)))
 	b.WriteString(strings.TrimPrefix(m.aboardLine(w), "\n"))
 	hint := "enter does the picked action"
-	if m.obs.State == match.Waiting {
+	switch {
+	case m.obs.State == match.Waiting && m.obs.Ready:
+		hint = "you are ready; waiting for your rival"
+	case m.obs.State == match.Waiting:
 		hint = "press r to start the clock"
 	}
 	if len(m.obs.Options) > 0 {

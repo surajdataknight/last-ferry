@@ -57,6 +57,15 @@ func (h *Host) Do(ctx context.Context, id PlayerID, a Action) (Result, error) {
 	return r, err
 }
 
+// Joined tells the other players that a player has connected (again).
+func (h *Host) Joined(ctx context.Context, id PlayerID, again bool) error {
+	var jerr error
+	if err := h.call(ctx, func(m *Match) { jerr = m.Joined(id, again) }); err != nil {
+		return err
+	}
+	return jerr
+}
+
 // Observe reports what a player can see, with their events after since.
 func (h *Host) Observe(ctx context.Context, id PlayerID, since int) (Observation, error) {
 	var o Observation

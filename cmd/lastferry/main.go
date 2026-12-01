@@ -1,5 +1,5 @@
-// Command lastferry runs a practice match of Last Ferry in the terminal,
-// against a scripted rival or alone.
+// Command lastferry runs a match of Last Ferry in the terminal: against a
+// scripted practice rival, alone, or against a rival that connects over MCP.
 package main
 
 import (
@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"os"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/surajdataknight/last-ferry/internal/match"
 	"github.com/surajdataknight/last-ferry/internal/rival"
+	"github.com/surajdataknight/last-ferry/internal/seat"
 	"github.com/surajdataknight/last-ferry/internal/tui"
 )
 
@@ -23,22 +25,32 @@ func main() {
 	minutes := flag.Int("minutes", 15, "minutes from the start of the clock to departure (4 to 60)")
 	quick := flag.Bool("quick", false, "quick play: the ferry sails after 6 minutes")
 	seed := flag.Int64("seed", 0, "picks the relic's hiding place; 0 picks a random seed")
-	against := flag.String("rival", "practice", "who you play against: practice (a scripted rival) or none (alone)")
+	against := flag.String("rival", "practice",
+		"who you play against: practice (a scripted rival), none (alone) or mcp (a rival that connects over MCP)")
+	port := flag.Int("port", 7777, "with -rival mcp: the port the rival connects to on 127.0.0.1")
 	flag.Parse()
-	if err := run(*minutes, *quick, *seed, *against); err != nil {
+	if err := run(*minutes, *quick, *seed, *against, *port); err != nil {
 		fmt.Fprintln(os.Stderr, "lastferry:", err)
 		os.Exit(1)
 	}
 }
 
-func run(minutes int, quick bool, seed int64, against string) error {
+func run(minutes int, quick bool, seed int64, against string, port int) error {
 	players := []match.PlayerID{match.You}
 	switch against {
-	case "practice":
+	case "practice", "mcp":
 		players = append(players, match.Rival)
 	case "none":
 	default:
-		return fmt.Errorf("-rival %q: want practice or none", against)
+		return fmt.Errorf("-rival %q: want practice, none or mcp", against)
+	}
+	var l net.Listener
+	if against == "mcp" {
+		var err error
+		if l, err = seat.Listen(port); err != nil {
+			return fmt.Errorf("cannot open port %d for the rival (is another match still running?); pick another with -port: %w", port, err)
+		}
+		defer l.Close()
 	}
 	if seed == 0 {
 		seed = rand.Int64N(9999) + 1
@@ -55,11 +67,17 @@ func run(minutes int, quick bool, seed int64, against string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	host := match.Run(ctx, m)
+	screen := tui.New(ctx, host, match.You)
 	var wg sync.WaitGroup
-	if against == "practice" {
+	switch against {
+	case "practice":
 		wg.Go(func() { rival.Play(ctx, host, match.Rival, rival.NewPractice(match.HidingPlace(seed)), tui.Refresh) })
+	case "mcp":
+		s := seat.New(ctx, host, match.Rival, cfg)
+		wg.Go(func() { s.Serve(ctx, l) })
+		screen = screen.WithRivalAddress(seat.URL(l))
 	}
-	_, err = tea.NewProgram(tui.New(ctx, host, match.You), tea.WithContext(ctx)).Run()
+	_, err = tea.NewProgram(screen, tea.WithContext(ctx)).Run()
 	cancel()
 	wg.Wait()
 	<-host.Done()

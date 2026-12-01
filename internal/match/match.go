@@ -214,6 +214,7 @@ type Outcome struct {
 type Observation struct {
 	Player    PlayerID
 	State     State
+	Ready     bool          // the player has said they are ready
 	Clock     time.Duration // match time since the clock started
 	Departs   time.Duration // match time the ferry sails
 	Bells     []time.Duration
@@ -410,6 +411,7 @@ func (m *Match) Observe(id PlayerID, since int) (Observation, error) {
 	o := Observation{
 		Player:    id,
 		State:     m.state,
+		Ready:     p.ready,
 		Clock:     m.now,
 		Departs:   m.cfg.Length,
 		Bells:     m.cfg.Bells(),
@@ -448,6 +450,26 @@ func (m *Match) Observe(id PlayerID, since int) (Observation, error) {
 		o.Outcome = &out
 	}
 	return o, nil
+}
+
+// Joined tells the other players that a player has connected to the match,
+// or, when again is true, connected again from a new client.
+func (m *Match) Joined(id PlayerID, again bool) error {
+	m.catchUp()
+	p := m.players[id]
+	if p == nil {
+		return ErrNoPlayer
+	}
+	text := "Your rival has joined the match."
+	if again {
+		text = "Your rival has reconnected."
+	}
+	for _, q := range m.order {
+		if q != id {
+			m.tell(m.players[q], Plain, text)
+		}
+	}
+	return nil
 }
 
 // catchUp runs everything scheduled up to the clock's time, in order and at
